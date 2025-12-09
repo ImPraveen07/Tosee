@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tosee - Omegle Clone</title>
+<style>
+body { font-family: Arial; margin:0; background:#f0f0f0; display:flex; flex-direction:column; align-items:center; min-height:100vh; }
+header { width:100%; padding:10px; background:#222; color:#fff; display:flex; justify-content:space-between; align-items:center; }
+header h1 { margin:0; font-size:1.5em; }
+header button { padding:5px 10px; }
+#loginDiv, #usersDiv, #callDiv { width:100%; max-width:500px; text-align:center; margin-top:30px; }
+input { padding:8px; width:60%; max-width:80%; margin-right:5px; }
+button { padding:8px 12px; margin:5px; }
+#usersList { list-style:none; padding:0; }
+#usersList li { background:#fff; padding:8px; margin:5px 0; border-radius:5px; display:flex; justify-content:space-between; align-items:center; }
+video { width:45vw; max-width:300px; height:auto; border:1px solid #ccc; margin:5px; background:#000; }
+@media(max-width:600px){ video{width:90vw;} input{width:70%;} }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Tosee</h1>
+  <button id="logoutBtn">Logout</button>
+</header>
+
+<div id="loginDiv">
+  <h2>Enter your name</h2>
+  <input type="text" id="usernameInput" placeholder="Your name">
+  <button id="loginBtn">Login & Allow Camera</button>
+</div>
+
+<div id="usersDiv" style="display:none;">
+  <h2>Online Users</h2>
+  <ul id="usersList"></ul>
+</div>
+
+<div id="callDiv" style="display:none;">
+  <h2>Video Call with <span id="callWith"></span></h2>
+  <video id="localVideo" autoplay playsinline muted></video>
+  <video id="remoteVideo" autoplay playsinline></video>
+  <br>
+  <button id="endCallBtn">End Call</button>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-app.js";
+import { getAnalytics } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-analytics.js";
+import { getFirestore, collection, doc, setDoc, onSnapshot, deleteDoc, getDocs, arrayUnion } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-firestore.js";
+
+// FIREBASE CONFIG
+const firebaseConfig = {
+  apiKey: "AIzaSyAK4RsutqLec4B7RqVxSEohnpepy-6kwno",
+  authDomain: "saver-87208.firebaseapp.com",
+  projectId: "saver-87208",
+  storageBucket: "saver-87208.firebasestorage.app",
+  messagingSenderId: "365849173760",
+  appId: "1:365849173760:web:f00f1a55982ee5",
+  measurementId: "G-X8CWNDSX9W"
+};
+
+const app = initializeApp(firebaseConfig);
+getAnalytics(app);
+const db = getFirestore(app);
+
+let username = '';
+let localStream, pc;
+let currentCallUser = '';
+let isCaller = false; 
+const usersCol = collection(db, 'onlineUsers');
+
+// HTML Elements
+const loginDiv = document.getElementById('loginDiv');
+const usersDiv = document.getElementById('usersDiv');
+const callDiv = document.getElementById('callDiv');
+const callWithSpan = document.getElementById('callWith');
+const localVideo = document.getElementById('localVideo');
+const remoteVideo = document.getElementById('remoteVideo');
+const loginBtn = document.getElementById('loginBtn');
+const usersList = document.getElementById('usersList');
+const usernameInput = document.getElementById('usernameInput');
+
+// ICE Servers
+const iceServers = { iceServers:[{urls:'stun:stun.l.google.com:19302'}] };
+
+// --- Login & request permissions ---
+loginBtn.onclick = async () => {
+  username = usernameInput.value.trim();
+  if(!username) return alert("Enter a name");
+
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({video:true,audio:true});
+    localVideo.srcObject = localStream;
+
+    localStorage.setItem('username', username);
+    await setDoc(doc(usersCol, username), { online:true, timestamp:Date.now(), iceCandidates:[] });
+
+    loginDiv.style.display='none';
+    usersDiv.style.display='block';
+    loadUsers();
+    listenForSignals();
+  } catch(e){
+    console.error("Camera/Mic access denied", e);
+    alert("You must allow camera and microphone access to continue.");
+  }
+}
+
+// --- Logout ---
+document.getElementById('logoutBtn').onclick = async ()=>{
+  if(username){
+    await deleteDoc(doc(usersCol, username));
+    localStorage.removeItem('username');
+    location.reload();
+  }
+}
+
+// --- Load online users ---
+async function loadUsers(){
+  const snapshot = await getDocs(usersCol);
+  usersList.innerHTML='';
+  snapshot.forEach(docSnap=>{
+    const name = docSnap.id;
+    if(name!==username){
+      const li = document.createElement('li');
+      li.textContent = name;
+      const reqBtn = document.createElement('button');
+      reqBtn.textContent='Call';
+      reqBtn.onclick = ()=>sendCallRequest(name);
+      li.appendChild(reqBtn);
+      usersList.appendChild(li);
+    }
+  });
+}
+
+// --- Setup Peer Connection ---
+async function setupPeerConnection(targetUser){
+  pc = new RTCPeerConnection(iceServers);
+  currentCallUser = targetUser;
+  callWithSpan.textContent = targetUser;
+  usersDiv.style.display='none';
+  callDiv.style.display='block';
+
+  localStream.getTracks().forEach(track=>pc.addTrack(track, localStream));
+
+  pc.ontrack = e=>{
+    if(e.streams && e.streams[0]) remoteVideo.srcObject = e.streams[0];
+  };
+
+  pc.onicecandidate = async e=>{
+    if(e.candidate){
+      await setDoc(doc(usersCol, targetUser), {
+        iceCandidates: arrayUnion(e.candidate),
+        from: username
+      }, {merge:true});
+    }
+  };
+}
+
+// --- Caller: send request ---
+async function sendCallRequest(target){
+  isCaller = true;
+  await setDoc(doc(usersCol, target), { requestFrom: username }, {merge:true});
+  alert(`Call request sent to ${target}. Waiting for acceptance.`);
+}
+
+// --- Caller: create offer ---
+async function initiateCall(target){
+  await setupPeerConnection(target);
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await setDoc(doc(usersCol, target), { offer: offer, from: username }, {merge:true});
+}
+
+// --- Receiver: accept call & answer ---
+async function receiveCall(caller, offer){
+  await setupPeerConnection(caller);
+  await pc.setRemoteDescription(offer);
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  await setDoc(doc(usersCol, caller), { answer: answer, from: username }, {merge:true});
+  await setDoc(doc(usersCol, username), { requestFrom: null }, {merge:true});
+}
+
+// --- Listen for Firestore signals ---
+function listenForSignals(){
+  onSnapshot(doc(usersCol, username), async docSnap=>{
+    const data = docSnap.data();
+    if(!data) return;
+
+    // Incoming request
+    if(data.requestFrom && !currentCallUser){
+      const accept = confirm(`${data.requestFrom} sent a call request. Accept?`);
+      if(accept) receiveCall(data.requestFrom, (await getDocs(usersCol)).docs.find(d=>d.id===data.requestFrom).data().offer);
+      else await setDoc(doc(usersCol, data.requestFrom), { rejectedCallFrom: username }, {merge:true});
+      await setDoc(doc(usersCol, username), { requestFrom: null }, {merge:true});
+    }
+
+    // Caller received answer
+    if(data.answer && data.from && currentCallUser === data.from){
+      await pc.setRemoteDescription(data.answer);
+      await setDoc(doc(usersCol, username), { answer:null }, {merge:true});
+    }
+
+    // ICE candidates
+    if(data.iceCandidates && data.from === currentCallUser){
+      for(const c of data.iceCandidates){
+        try{ await pc.addIceCandidate(c); } catch(e){console.error(e);}
+      }
+      await setDoc(doc(usersCol, username), { iceCandidates: [] }, {merge:true});
+    }
+
+    // Rejection
+    if(data.rejectedCallFrom && currentCallUser===data.rejectedCallFrom){
+      alert(`${data.rejectedCallFrom} rejected your call.`);
+      endCall();
+      await setDoc(doc(usersCol, username), { rejectedCallFrom:null }, {merge:true});
+    }
+  });
+}
+
+// --- End call ---
+async function endCall(){
+  pc?.close();
+  localStream.getTracks().forEach(t=>t.stop());
+  pc = null;
+  localVideo.srcObject = null;
+  remoteVideo.srcObject = null;
+  callDiv.style.display='none';
+  usersDiv.style.display='block';
+  if(currentCallUser) await setDoc(doc(usersCol, currentCallUser), { callEndedBy: username }, {merge:true});
+  currentCallUser = '';
+  isCaller = false;
+  await setDoc(doc(usersCol, username), { online:true, requestFrom:null }, {merge:true});
+}
+
+document.getElementById('endCallBtn').onclick = endCall;
+
+// --- Remove user on exit ---
+window.addEventListener('beforeunload', async ()=>{
+  if(username) await deleteDoc(doc(usersCol, username));
+});
+
+</script>
+</body>
+</html>
